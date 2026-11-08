@@ -142,9 +142,11 @@ sensor:
     state_class: measurement
     accuracy_decimals: 0
     icon: "mdi:timer-outline"
+    update_interval: 10s
     lambda: |-
-      if (std::isnan(g_harvia.timer_remaining_min)) return {};
-      return g_harvia.timer_remaining_min;
+      float rem = harvia_get_timer_remaining_min();
+      if (std::isnan(rem)) return {};
+      return rem;
 
   # Diagnostic Memory Sensors
   - platform: debug

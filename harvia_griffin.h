@@ -57,6 +57,10 @@ struct HarviaState {
   uint32_t last_disp_rx_time = 0;
   uint32_t last_ha_publish_time = 0;
 
+  // Active session countdown tracking
+  uint32_t session_start_sec = 0;  // Configured session runtime in seconds (e.g. 10800 for 3h)
+  uint32_t session_start_ms = 0;   // millis() timestamp when session started or timer adjusted
+
   // Last values published to Home Assistant (for change detection)
   float published_cur_temp = NAN;
   float published_target_temp = NAN;
@@ -67,6 +71,23 @@ struct HarviaState {
 };
 
 static HarviaState g_harvia;
+
+// Dynamic timer remaining calculation (minutes), counting down from session start/adjustment
+inline float harvia_get_timer_remaining_min() {
+  if (!g_harvia.heater || g_harvia.session_start_sec == 0) {
+    if (g_harvia.last_pu_rx_time == 0 && g_harvia.last_disp_rx_time == 0) {
+      return NAN;
+    }
+    return 0.0f;
+  }
+  uint32_t now = millis();
+  uint32_t elapsed_sec = (now - g_harvia.session_start_ms) / 1000;
+  if (elapsed_sec >= g_harvia.session_start_sec) {
+    return 0.0f;
+  }
+  uint32_t remaining_sec = g_harvia.session_start_sec - elapsed_sec;
+  return std::ceil((float)remaining_sec / 60.0f);
+}
 
 // Internal helper to decode a verified, complete packet
 inline void harvia_decode_packet(
@@ -130,12 +151,21 @@ inline void harvia_decode_packet(
   // -------------------------------------------------------------
   else if (subtype == 'D' && len >= 11) {
     uint8_t cmd = p[6];
-    if (cmd == 0x1E) { // Timer remaining seconds
+    if (cmd == 0x1E) { // Timer remaining seconds / runtime configuration
       uint16_t secs = (uint16_t)p[7] | ((uint16_t)p[8] << 8);
-      float mins = (float)secs / 60.0f;
-      ESP_LOGI("harvia", "[%s %c%c] Timer: %d sec (%.0f min)", source_tag, p_type, subtype, secs, mins);
-      g_harvia.timer_remaining_min = mins;
       g_harvia.heater = (secs > 0);
+      if (secs > 0) {
+        g_harvia.session_start_sec = secs;
+        g_harvia.session_start_ms = now;
+        g_harvia.timer_remaining_min = std::ceil((float)secs / 60.0f);
+      } else {
+        g_harvia.session_start_sec = 0;
+        g_harvia.session_start_ms = 0;
+        g_harvia.timer_remaining_min = 0.0f;
+      }
+      ESP_LOGI("harvia", "[%s %c%c] Timer setting: %d sec (%.0f min), heater: %s",
+               source_tag, p_type, subtype, secs, g_harvia.timer_remaining_min,
+               g_harvia.heater ? "ON" : "OFF");
     } else if (cmd == 0x28) { // Setpoint in tenths of °C
       uint16_t temp_tenths = (uint16_t)p[7] | ((uint16_t)p[8] << 8);
       float target = (float)temp_tenths / 10.0f;
@@ -153,6 +183,11 @@ inline void harvia_decode_packet(
     uint8_t state = p[7];
     if (cmd == 0x22) {
       g_harvia.heater = (state == 0x01);
+      if (!g_harvia.heater) {
+        g_harvia.session_start_sec = 0;
+        g_harvia.session_start_ms = 0;
+        g_harvia.timer_remaining_min = 0.0f;
+      }
       ESP_LOGI("harvia", "[%s %c%c] Heater toggle: %s", source_tag, p_type, subtype, state == 0x01 ? "ON" : "OFF");
     } else if (cmd == 0x3C) {
       g_harvia.light = (state == 0x01);
@@ -160,6 +195,60 @@ inline void harvia_decode_packet(
     } else if (cmd == 0x32) {
       g_harvia.fan = (state == 0x01);
       ESP_LOGI("harvia", "[%s %c%c] Fan toggle: %s", source_tag, p_type, subtype, state == 0x01 ? "ON" : "OFF");
+    }
+  }
+  // -------------------------------------------------------------
+  // 4. Runtime / Session Keepalive: 'F' (TQF)
+  // -------------------------------------------------------------
+  else if (subtype == 'F' && len >= 13) {
+    uint8_t cmd = p[6];
+    if (cmd == 0x9C) {
+      uint16_t secs = (uint16_t)p[7] | ((uint16_t)p[8] << 8);
+      ESP_LOGD("harvia", "[%s %c%c] TQF Session Runtime: %d sec", source_tag, p_type, subtype, secs);
+      if (secs > 0) {
+        g_harvia.heater = true;
+        // Boot sync if starting while heater is already running
+        if (g_harvia.session_start_sec == 0) {
+          g_harvia.session_start_sec = secs;
+          g_harvia.session_start_ms = now;
+          g_harvia.timer_remaining_min = std::ceil((float)secs / 60.0f);
+        } else if (secs < g_harvia.session_start_sec) {
+          // Bus is broadcasting decremented remaining time or timer was reduced
+          uint32_t current_calc_remaining = (g_harvia.session_start_sec > ((now - g_harvia.session_start_ms) / 1000))
+              ? (g_harvia.session_start_sec - ((now - g_harvia.session_start_ms) / 1000)) : 0;
+          if (std::abs((int)secs - (int)current_calc_remaining) > 30) {
+            g_harvia.session_start_sec = secs;
+            g_harvia.session_start_ms = now;
+            g_harvia.timer_remaining_min = std::ceil((float)secs / 60.0f);
+          }
+        }
+      }
+    }
+  }
+  // -------------------------------------------------------------
+  // 5. Display Extended Response: 'H' (TRH)
+  // -------------------------------------------------------------
+  else if (subtype == 'H' && len >= 15) {
+    uint8_t cmd = p[6];
+    if (cmd == 0x65) {
+      uint16_t secs = (uint16_t)p[7] | ((uint16_t)p[8] << 8);
+      ESP_LOGD("harvia", "[%s %c%c] TRH Session Runtime: %d sec", source_tag, p_type, subtype, secs);
+      if (secs > 0) {
+        g_harvia.heater = true;
+        if (g_harvia.session_start_sec == 0) {
+          g_harvia.session_start_sec = secs;
+          g_harvia.session_start_ms = now;
+          g_harvia.timer_remaining_min = std::ceil((float)secs / 60.0f);
+        } else if (secs < g_harvia.session_start_sec) {
+          uint32_t current_calc_remaining = (g_harvia.session_start_sec > ((now - g_harvia.session_start_ms) / 1000))
+              ? (g_harvia.session_start_sec - ((now - g_harvia.session_start_ms) / 1000)) : 0;
+          if (std::abs((int)secs - (int)current_calc_remaining) > 30) {
+            g_harvia.session_start_sec = secs;
+            g_harvia.session_start_ms = now;
+            g_harvia.timer_remaining_min = std::ceil((float)secs / 60.0f);
+          }
+        }
+      }
     }
   }
 }
@@ -231,6 +320,10 @@ inline void harvia_process_packet(
       candidate_lengths = {10};
     } else if (subtype == 'D') {
       candidate_lengths = {11};
+    } else if (subtype == 'E') {
+      candidate_lengths = {12};
+    } else if (subtype == 'F') {
+      candidate_lengths = {13};
     } else if (subtype == 'G') {
       candidate_lengths = {14};
     } else if (subtype == 'H') {
@@ -304,7 +397,8 @@ inline void harvia_sync_to_homeassistant(
   if (!std::isnan(g_harvia.target_temp) && g_harvia.target_temp != g_harvia.published_target_temp) {
     value_changed = true;
   }
-  if (!std::isnan(g_harvia.timer_remaining_min) && g_harvia.timer_remaining_min != g_harvia.published_timer_min) {
+  float current_timer = harvia_get_timer_remaining_min();
+  if (!std::isnan(current_timer) && current_timer != g_harvia.published_timer_min) {
     value_changed = true;
   }
   if ((int)g_harvia.heater != g_harvia.published_heater) {
@@ -333,9 +427,9 @@ inline void harvia_sync_to_homeassistant(
       g_harvia.published_target_temp = g_harvia.target_temp;
       t_temp->publish_state(g_harvia.target_temp);
     }
-    if (timer != nullptr && !std::isnan(g_harvia.timer_remaining_min)) {
-      g_harvia.published_timer_min = g_harvia.timer_remaining_min;
-      timer->publish_state(g_harvia.timer_remaining_min);
+    if (timer != nullptr && !std::isnan(current_timer)) {
+      g_harvia.published_timer_min = current_timer;
+      timer->publish_state(current_timer);
     }
     if (heater != nullptr) {
       g_harvia.published_heater = (int)g_harvia.heater;

@@ -68,24 +68,36 @@ Sent when setting the target temperature:
   * `3E 03` $\rightarrow$ `0x033E` = $830 = \mathbf{83.0^\circ\text{C}}$
 
 ### 3.4 Sauna Timer / Remaining Runtime (`TQD 51 1E` / `TQF 51 9C` / `TRH 51 65`)
-16-bit unsigned integer (Little-Endian) representing **total runtime in seconds**:
-* **3.0 Hours (10,800 s / 180 min):**
+16-bit unsigned integer (Little-Endian) representing **runtime configuration and session keepalive in seconds**:
+
+* **Initial Timer Configuration / Manual Adjustment (`TQD 51 1E`):**
+  Transmitted when starting the heater, stopping it, or adjusting the preset run time via the display buttons:
+  * **3.0 Hours (10,800 s / 180 min):**
+    ```
+    Master:   [54 51 44 09 07 51 1E 30 2A 64 FB]
+    Display:  [CC CC CC CC F0 54 52 44 07 0A 51 1E 30 2A 0D 57]
+    ```
+    `30 2A` $\rightarrow$ `0x2A30` = $\mathbf{10,800\text{ s}}$ ($3\text{h }00\text{m}$).
+  * **2.0 Hours (7,200 s / 120 min):**
+    ```
+    Master:   [54 51 44 09 07 51 1E 20 1C 31 1D]
+    Display:  [CC CC CC CC F0 54 52 44 07 0A 51 1E 20 1C 58 B1]
+    ```
+    `20 1C` $\rightarrow$ `0x1C20` = $\mathbf{7,200\text{ s}}$ ($2\text{h }00\text{m}$).
+  * **Heater OFF (0 s):**
+    ```
+    Master:   [54 51 44 09 07 51 1E 00 00 E4 46]
+    Display:  [CC CC CC CC F0 54 52 44 07 0A 51 1E 00 00 8D EA]
+    ```
+    `00 00` $\rightarrow$ $0\text{ s}$.
+
+* **Periodic Session Runtime Keepalives (`TQF 51 9C` / `TRH 51 65`):**
+  During active heating, the Power Unit sends `TQF 51 9C` (13 bytes) every 10–13 seconds, and the Display responds with `TRH 51 65` (15 bytes) every ~10 seconds:
   ```
-  Master:   [54 51 44 09 07 51 1E 30 2A 64 FB]
-  Display:  [CC CC CC CC F0 54 52 44 07 0A 51 1E 30 2A 0D 57]
+  Power Unit (TQF): [54 51 46 09 07 51 9C 30 2A 00 00 39 AE]
+  Display (TRH):    [CC CC CC CC F0 54 52 48 07 0A 51 65 30 2A 00 00 10 00 DD 2C]
   ```
-  `30 2A` $\rightarrow$ `0x2A30` = $\mathbf{10,800\text{ s}}$ ($3\text{h }00\text{m}$).
-* **2.0 Hours (7,200 s / 120 min):**
-  ```
-  Master:   [54 51 44 09 07 51 1E 20 1C 31 1D]
-  Display:  [CC CC CC CC F0 54 52 44 07 0A 51 1E 20 1C 58 B1]
-  ```
-  `20 1C` $\rightarrow$ `0x1C20` = $\mathbf{7,200\text{ s}}$ ($2\text{h }00\text{m}$).
-* **Heater OFF (0 s):**
-  ```
-  Master:   [54 51 44 09 07 51 1E 00 00 E4 46]
-  ```
-  `00 00` $\rightarrow$ $0\text{ s}$.
+  * *Note on Countdown Mechanism:* The physical display MCU maintains the ticking minute countdown locally on its internal hardware timer. Active session remaining time is tracked by elapsed time against `session_start_ms` and resynchronized whenever `TQD 51 1E`, `TQF 51 9C`, or `TRH 51 65` is received.
 
 ### 3.5 Relay Control Commands (`TQC` / `TRC`)
 
